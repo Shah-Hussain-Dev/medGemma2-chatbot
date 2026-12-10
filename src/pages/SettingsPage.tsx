@@ -5,6 +5,8 @@ import {
   Cpu,
   Database,
   HardDrive,
+  HardDriveDownload,
+  KeyRound,
   Play,
   Power,
   RefreshCw,
@@ -25,6 +27,7 @@ import {
 import {
   cancelModelDownload,
   clearAllCachedModelsFromLaptop,
+  exportCachedModelToLaptopDownloads,
   initializeCachedModelByKey,
   refreshCachedModels,
   refreshHardwareDiagnostics,
@@ -34,6 +37,19 @@ import {
 import { useChatStore } from '@/src/stores/chatStore';
 import { useModelStore } from '@/src/stores/modelStore';
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/src/utils/format';
+
+function formatStorageBackendLabel(backend: 'opfs' | 'cache_api' | 'indexeddb'): string {
+  if (backend === 'opfs') return 'OPFS';
+  if (backend === 'cache_api') return 'Cache Storage';
+  return 'IndexedDB';
+}
+
+function maskToken(token: string): string {
+  const trimmed = token.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return '••••••••';
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
 
 export function SettingsPage() {
   const status = useModelStore((s) => s.status);
@@ -45,6 +61,7 @@ export function SettingsPage() {
   const cachedModels = useModelStore((s) => s.cachedModels);
   const storageQuota = useModelStore((s) => s.storageQuota);
   const updateConfig = useModelStore((s) => s.updateConfig);
+  const clearSavedAccessToken = useModelStore((s) => s.clearSavedAccessToken);
   const setModelDialogOpen = useModelStore((s) => s.setModelDialogOpen);
 
   const conversationsCount = useChatStore((s) => s.conversations.length);
@@ -78,6 +95,16 @@ export function SettingsPage() {
     }
   };
 
+  const handleExportCached = async (cacheKey: string) => {
+    try {
+      const fileName = await exportCachedModelToLaptopDownloads(cacheKey);
+      toast.success(`Exported "${fileName}" to your laptop Downloads folder.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to export cached model.';
+      toast.error(msg);
+    }
+  };
+
   const handleDeleteCached = async (cacheKey: string, name: string) => {
     await removeCachedModelFromLaptop(cacheKey);
     toast.success(`Deleted "${name}" from laptop cache.`);
@@ -88,12 +115,23 @@ export function SettingsPage() {
     toast.success('Cleared all cached .litertlm models from laptop storage.');
   };
 
+  const handleClearSavedToken = () => {
+    clearSavedAccessToken();
+    toast.success('Cleared saved Hugging Face token from local storage.');
+  };
+
   const handleWipeConversations = () => {
     stopActiveGeneration();
     resetInferenceSessionBinding();
     clearAllSessionData();
     toast.success('Deleted all conversations and uploaded reports from browser IndexedDB.');
   };
+
+  const primaryCacheBackendName = storageQuota?.opfsSupported
+    ? 'Origin Private File System (OPFS)'
+    : storageQuota?.cacheApiSupported
+      ? 'Browser Cache Storage'
+      : 'Browser IndexedDB';
 
   return (
     <div className="h-full overflow-y-auto px-4 py-6 sm:px-8 sm:py-8">
@@ -103,8 +141,8 @@ export function SettingsPage() {
             Model &amp; Local Storage Settings
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Manage on-device LiteRT-LM execution, laptop-cached `.litertlm` model weights, and
-            browser IndexedDB conversation storage.
+            Manage on-device LiteRT-LM execution, laptop-cached `.litertlm` model weights, saved
+            Hugging Face credentials, and browser IndexedDB conversation storage.
           </p>
         </div>
 
@@ -202,7 +240,7 @@ export function SettingsPage() {
           )}
         </section>
 
-        {/* Cached Models on Laptop Storage (OPFS) */}
+        {/* Cached Models on Laptop Storage (OPFS / Cache Storage) */}
         <section className="space-y-4 rounded-xl border border-border bg-background p-5">
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
             <div className="flex items-start gap-2.5">
@@ -214,9 +252,7 @@ export function SettingsPage() {
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   Saved in{' '}
                   <strong className="font-medium text-foreground">
-                    {storageQuota?.opfsSupported
-                      ? 'Origin Private File System (OPFS)'
-                      : 'Browser IndexedDB'}
+                    {primaryCacheBackendName}
                   </strong>
                   {storageQuota?.usageBytes !== null && storageQuota?.usageBytes !== undefined && (
                     <>
@@ -286,11 +322,11 @@ export function SettingsPage() {
                         <span className="font-mono tabular-nums">
                           {formatBytes(item.sizeBytes)}
                         </span>{' '}
-                        · {item.fileName} · {item.storageBackend.toUpperCase()} · Last used{' '}
-                        {formatRelativeTime(item.lastUsedAt)}
+                        · {item.fileName} · {formatStorageBackendLabel(item.storageBackend)} · Last
+                        used {formatRelativeTime(item.lastUsedAt)}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         type="button"
                         size="sm"
@@ -300,6 +336,17 @@ export function SettingsPage() {
                       >
                         <Play className="h-3.5 w-3.5" />
                         <span>{isActive ? 'Reload' : 'Load from Disk'}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isBusy}
+                        title="Save a .litertlm copy to your laptop Downloads folder"
+                        onClick={() => void handleExportCached(item.cacheKey)}
+                      >
+                        <HardDriveDownload className="h-3.5 w-3.5" />
+                        <span>Save File</span>
                       </Button>
                       <Button
                         type="button"
@@ -390,19 +437,21 @@ export function SettingsPage() {
           )}
         </section>
 
-        {/* Inference Tuning */}
+        {/* Inference & Persistence Controls */}
         <section className="space-y-4 rounded-xl border border-border bg-background p-5">
           <div className="flex items-center gap-2">
             <Sliders className="h-4 w-4 text-primary" />
             <h2 className="font-display text-sm font-semibold text-foreground">
-              Inference Parameters
+              Inference &amp; Local Persistence
             </h2>
           </div>
 
           <div className="space-y-4 text-xs">
             <div className="flex items-center justify-between gap-4">
               <div>
-                <p className="font-medium text-foreground">Save Models Locally on Laptop (OPFS)</p>
+                <p className="font-medium text-foreground">
+                  Save Models Locally on Laptop (OPFS / Cache Storage)
+                </p>
                 <p className="text-muted-foreground">
                   Automatically store downloaded or selected `.litertlm` files on disk for offline
                   reuse across refreshes.
@@ -413,6 +462,63 @@ export function SettingsPage() {
                 onCheckedChange={(checked) => updateConfig({ cacheModelLocally: checked })}
                 aria-label="Cache models locally on laptop"
               />
+            </div>
+
+            <Separator />
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="font-medium text-foreground">Auto-Load Cached Model on Startup</p>
+                <p className="text-muted-foreground">
+                  Automatically load your most recently used cached model into WebGPU whenever you
+                  open the app, with zero re-downloading.
+                </p>
+              </div>
+              <Switch
+                checked={config.autoLoadCachedModel}
+                onCheckedChange={(checked) => updateConfig({ autoLoadCachedModel: checked })}
+                aria-label="Auto-load cached model on startup"
+              />
+            </div>
+
+            <Separator />
+
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <div className="space-y-1">
+                <p className="flex items-center gap-1.5 font-medium text-foreground">
+                  <KeyRound className="h-3.5 w-3.5 text-primary" />
+                  <span>Remember Hugging Face Token Locally</span>
+                </p>
+                <p className="text-muted-foreground">
+                  Keep your Hugging Face Read token in local browser storage on this device so you
+                  don&apos;t have to re-paste it.{' '}
+                  {config.accessToken ? (
+                    <span className="font-mono text-foreground">
+                      Saved: {maskToken(config.accessToken)}
+                    </span>
+                  ) : (
+                    <span>No token currently saved.</span>
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {config.accessToken && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleClearSavedToken}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    <span>Clear Token</span>
+                  </Button>
+                )}
+                <Switch
+                  checked={config.rememberTokenLocally}
+                  onCheckedChange={(checked) => updateConfig({ rememberTokenLocally: checked })}
+                  aria-label="Remember Hugging Face token locally"
+                />
+              </div>
             </div>
 
             <Separator />
@@ -525,8 +631,11 @@ export function SettingsPage() {
               permanently without deleting your cached `.litertlm` model weights.
             </li>
             <li>
-              • <strong className="text-foreground">Token Safety:</strong> Optional Hugging Face
-              tokens are never written to IndexedDB or localStorage.
+              • <strong className="text-foreground">Local Token Control:</strong> When
+              &ldquo;Remember Hugging Face Token Locally&rdquo; is enabled, your Read token is saved
+              only in this browser&apos;s local storage so you don&apos;t have to re-enter it. It is
+              only sent to Hugging Face when downloading an uncached gated model, and you can clear
+              it anytime above.
             </li>
             <li className="flex items-start gap-1.5 pt-0.5 text-foreground">
               <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />

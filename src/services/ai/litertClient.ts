@@ -12,7 +12,7 @@ import {
 import { APP_CONFIG } from '@/src/config/appConfig';
 import {
   buildModelCacheKey,
-  findCachedModelByAnyKey,
+  findCachedModelForSource,
   openCachedModelByKey,
   saveLocalFileToCache,
   saveModelStreamToLocalCache,
@@ -287,10 +287,10 @@ export class LiteRtLmClient {
 
       params.onStatusChange('loading');
       params.onProgress({
-        percent: 5,
-        loadedBytes: 0,
+        percent: 55,
+        loadedBytes: cached.blob.size,
         totalBytes: cached.blob.size,
-        stageMessage: `Loading ${cached.record.fileName} from local laptop cache...`,
+        stageMessage: `Loaded ${cached.record.fileName} from laptop cache (0 B downloaded). Initializing WebGPU...`,
       });
     } else if (params.sourceType === 'medgemma_local_file') {
       // Path 2: User-picked local .litertlm file (optionally persisted to OPFS for instant reload)
@@ -309,10 +309,10 @@ export class LiteRtLmClient {
       if (params.cacheModelLocally !== false) {
         params.onStatusChange('loading');
         params.onProgress({
-          percent: 3,
+          percent: 5,
           loadedBytes: 0,
           totalBytes: params.localFile.size,
-          stageMessage: `Saving ${params.localFile.name} to laptop browser storage for offline reuse...`,
+          stageMessage: `Saving ${params.localFile.name} to laptop storage for instant offline reuse...`,
         });
 
         try {
@@ -322,7 +322,7 @@ export class LiteRtLmClient {
             (loadedBytes, totalBytes) => {
               const pct =
                 totalBytes && totalBytes > 0
-                  ? Math.min(85, Math.round((loadedBytes / totalBytes) * 85))
+                  ? Math.min(82, Math.round((loadedBytes / totalBytes) * 82))
                   : 0;
               params.onProgress({
                 percent: pct,
@@ -340,7 +340,6 @@ export class LiteRtLmClient {
           if (cacheErr instanceof DOMException && cacheErr.name === 'AbortError') {
             throw cacheErr;
           }
-          // If disk quota is full, still load directly from the user-selected File
           modelBlobOrFile = params.localFile;
         }
       } else {
@@ -352,34 +351,36 @@ export class LiteRtLmClient {
         percent: 88,
         loadedBytes: cachedSizeBytes,
         totalBytes: cachedSizeBytes,
-        stageMessage: `Loading ${params.localFile.name} into WebGPU memory...`,
+        stageMessage: `Compiling ${params.localFile.name} on WebGPU (zero-copy disk read)...`,
       });
     } else {
-      // Path 3: Hugging Face URI or custom HTTPS URL — check laptop cache FIRST before any download!
+      // Path 3: Hugging Face URI or custom HTTPS URL — ALWAYS check laptop cache FIRST before any network call!
       const targetUrl = params.modelUrl?.trim();
       if (!targetUrl) {
         throw new Error('Provide a Hugging Face URI (hf://...) or direct .litertlm HTTPS URL.');
       }
 
       if (!params.forceRedownload) {
-        const quickHit = await findCachedModelByAnyKey(
-          [buildModelCacheKey({ modelUrl: targetUrl })],
-          targetUrl,
-        );
+        const quickHit = await findCachedModelForSource({
+          candidateKeys: [buildModelCacheKey({ modelUrl: targetUrl })],
+          modelUrl: targetUrl,
+          sourceType: params.sourceType,
+        });
         if (quickHit) {
           loadedFromCache = true;
           activeCacheKey = quickHit.record.cacheKey;
           cachedSizeBytes = quickHit.blob.size;
           resolvedFileName = quickHit.record.fileName;
           resolvedUrl = quickHit.record.modelUrl;
+          effectiveDisplayName = quickHit.record.displayName;
           modelBlobOrFile = quickHit.blob;
 
           params.onStatusChange('loading');
           params.onProgress({
-            percent: 10,
-            loadedBytes: 0,
+            percent: 60,
+            loadedBytes: quickHit.blob.size,
             totalBytes: quickHit.blob.size,
-            stageMessage: `Found ${quickHit.record.fileName} in local laptop cache — skipping download...`,
+            stageMessage: `Found ${quickHit.record.fileName} saved on your laptop — skipping download & loading into WebGPU...`,
           });
         }
       }
@@ -424,12 +425,19 @@ export class LiteRtLmClient {
           modelUrl: targetUrl,
         });
 
-        // Second cache check using resolved SHA-256 / resolved URL (handles branch/commit match)
+        // Second cache check using resolved SHA-256 / resolved URL / exact filename
         if (!params.forceRedownload) {
-          const resolvedHit = await findCachedModelByAnyKey(
-            [cacheKey, buildModelCacheKey({ resolvedUrl: resolvedModelUrl })],
-            targetUrl,
-          );
+          const resolvedHit = await findCachedModelForSource({
+            candidateKeys: [
+              cacheKey,
+              buildModelCacheKey({ resolvedUrl: resolvedModelUrl }),
+              buildModelCacheKey({ modelUrl: targetUrl }),
+            ],
+            modelUrl: targetUrl,
+            sourceType: params.sourceType,
+            fileName: resolvedFileName,
+          });
+
           if (resolvedHit) {
             loadedFromCache = true;
             activeCacheKey = resolvedHit.record.cacheKey;
@@ -438,10 +446,10 @@ export class LiteRtLmClient {
 
             params.onStatusChange('loading');
             params.onProgress({
-              percent: 10,
-              loadedBytes: 0,
+              percent: 60,
+              loadedBytes: resolvedHit.blob.size,
               totalBytes: resolvedHit.blob.size,
-              stageMessage: `Loaded ${resolvedHit.record.fileName} from local laptop cache (verified)...`,
+              stageMessage: `Verified ${resolvedHit.record.fileName} in laptop cache — skipping download & loading into WebGPU...`,
             });
           }
         }
@@ -455,7 +463,7 @@ export class LiteRtLmClient {
             totalBytes: expectedSize,
             stageMessage:
               params.cacheModelLocally !== false
-                ? `Downloading ${resolvedFileName} & saving to laptop storage...`
+                ? `Downloading ${resolvedFileName} once & saving to laptop storage...`
                 : `Downloading ${resolvedFileName}...`,
           });
 
@@ -495,7 +503,6 @@ export class LiteRtLmClient {
             expectedSize;
 
           if (params.cacheModelLocally !== false) {
-            // Stream directly to laptop SSD (OPFS) so the user never downloads it again
             const saved = await saveModelStreamToLocalCache({
               cacheKey,
               displayName: params.displayName,
@@ -508,12 +515,12 @@ export class LiteRtLmClient {
               signal: params.signal,
               onProgress: (loadedBytes, total) => {
                 const percent =
-                  total && total > 0 ? Math.min(88, Math.round((loadedBytes / total) * 88)) : 0;
+                  total && total > 0 ? Math.min(86, Math.round((loadedBytes / total) * 86)) : 0;
                 params.onProgress({
                   percent,
                   loadedBytes,
                   totalBytes: total,
-                  stageMessage: `Downloading & saving ${resolvedFileName} to laptop storage...`,
+                  stageMessage: `Downloading once & saving ${resolvedFileName} to laptop storage...`,
                 });
               },
             });
@@ -527,7 +534,7 @@ export class LiteRtLmClient {
               percent: 90,
               loadedBytes: saved.blob.size,
               totalBytes: saved.blob.size,
-              stageMessage: `Saved to laptop storage. Compiling ${resolvedFileName} on WebGPU...`,
+              stageMessage: `Saved permanently to laptop storage! Compiling ${resolvedFileName} on WebGPU...`,
             });
           } else {
             rawModelInput = createProgressTrackedStream(
@@ -541,31 +548,15 @@ export class LiteRtLmClient {
       }
     }
 
-    const createModelInputForEngine = (): ModelInput => {
-      if (modelBlobOrFile) {
-        return createProgressTrackedStream(
-          modelBlobOrFile.stream(),
-          modelBlobOrFile.size,
-          loadedFromCache
-            ? `Loading ${resolvedFileName ?? 'model'} from laptop storage into WebGPU...`
-            : `Compiling ${resolvedFileName ?? 'model'} on WebGPU...`,
-          (progress) => {
-            const scaledPercent = loadedFromCache
-              ? Math.max(10, Math.min(99, progress.percent))
-              : 88 + Math.round(progress.percent * 0.11);
-            params.onProgress({
-              ...progress,
-              percent: scaledPercent,
-            });
-          },
-        );
-      }
-      if (rawModelInput) return rawModelInput;
-      throw new Error('No model data stream available to initialize LiteRT-LM.');
-    };
+    // Pass Blob/File directly to Engine.create so LiteRT-LM uses BlobDataStreamWrapper
+    // (fast random-access 16 MB disk slices instead of sequential stream re-buffering!)
+    const modelForEngine: ModelInput = modelBlobOrFile ?? rawModelInput!;
+    if (!modelForEngine) {
+      throw new Error('No model artifact available to initialize LiteRT-LM.');
+    }
 
     const baseSettings: EngineSettings = {
-      model: createModelInputForEngine(),
+      model: modelForEngine,
       backend: Backend.GPU,
       mainExecutorSettings: {
         maxNumTokens: params.maxNumTokens || APP_CONFIG.defaultMaxNumTokens,
@@ -586,11 +577,11 @@ export class LiteRtLmClient {
         visionSupported = false;
         params.onStatusChange('loading');
         params.onProgress({
-          percent: 60,
-          loadedBytes: 0,
+          percent: 92,
+          loadedBytes: cachedSizeBytes ?? 0,
           totalBytes: cachedSizeBytes,
           stageMessage:
-            'Vision encoder not found in bundle; initializing text-only medical inference...',
+            'Vision encoder not found in bundle; initializing text-only medical inference from disk...',
         });
 
         if (modelBlobOrFile) {
@@ -646,8 +637,8 @@ export class LiteRtLmClient {
       totalBytes: cachedSizeBytes,
       stageMessage: loadedFromCache
         ? visionSupported
-          ? 'Ready from laptop cache (text + vision enabled).'
-          : 'Ready from laptop cache (text-only bundle).'
+          ? 'Ready from laptop cache (0 B downloaded · text + vision).'
+          : 'Ready from laptop cache (0 B downloaded · text-only).'
         : visionSupported
           ? 'Saved locally & ready on WebGPU (text + vision enabled).'
           : 'Saved locally & ready on WebGPU (text-only bundle).',
@@ -663,6 +654,14 @@ export class LiteRtLmClient {
     await this.disposeConversation();
     this.activeConversation = await this.engine.createConversation(config);
     return this.activeConversation;
+  }
+
+  public async createStandaloneConversation(config?: ConversationConfig): Promise<Conversation> {
+    if (!this.engine) {
+      throw new Error('Model engine is not initialized. Load a model first.');
+    }
+    await this.disposeConversation();
+    return this.engine.createConversation(config);
   }
 
   public getActiveConversation(): Conversation | null {

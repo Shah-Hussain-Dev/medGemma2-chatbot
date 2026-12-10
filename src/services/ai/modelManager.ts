@@ -3,6 +3,7 @@ import { liteRtClient, runWebGpuDiagnostics } from '@/src/services/ai/litertClie
 import {
   clearAllCachedModels,
   deleteCachedModel,
+  exportCachedModelToDownloads,
   getLocalStorageQuotaInfo,
   listCachedModels,
 } from '@/src/services/storage/modelCacheService';
@@ -186,6 +187,10 @@ export async function removeCachedModelFromLaptop(cacheKey: string): Promise<voi
   }
   await deleteCachedModel(cacheKey);
   await refreshCachedModels();
+}
+
+export async function exportCachedModelToLaptopDownloads(cacheKey: string): Promise<string> {
+  return exportCachedModelToDownloads(cacheKey);
 }
 
 export async function clearAllCachedModelsFromLaptop(): Promise<void> {

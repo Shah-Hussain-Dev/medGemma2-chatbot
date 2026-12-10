@@ -6,6 +6,7 @@ import { ChatPage } from '@/src/pages/ChatPage';
 import { HistoryPage } from '@/src/pages/HistoryPage';
 import { HomePage } from '@/src/pages/HomePage';
 import { SettingsPage } from '@/src/pages/SettingsPage';
+import { XrayStudioPage } from '@/src/pages/XrayStudioPage';
 
 export default function App() {
   return (
@@ -15,6 +16,7 @@ export default function App() {
           <Routes>
             <Route path="/" element={<HomePage />} />
             <Route path="/chat/:conversationId" element={<ChatPage />} />
+            <Route path="/xray-studio" element={<XrayStudioPage />} />
             <Route path="/history" element={<HistoryPage />} />
             <Route path="/reports" element={<HistoryPage />} />
             <Route path="/settings" element={<SettingsPage />} />

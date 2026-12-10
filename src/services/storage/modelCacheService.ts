@@ -10,12 +10,14 @@ import {
 import type { ModelSourceType } from '@/src/types/medical';
 
 const OPFS_DIR_NAME = 'medgemma-models';
+const CACHE_API_NAME = 'medgemma-litertlm-models-v1';
 
 export interface StorageQuotaInfo {
   usageBytes: number | null;
   quotaBytes: number | null;
   isPersisted: boolean;
   opfsSupported: boolean;
+  cacheApiSupported: boolean;
 }
 
 export interface SaveStreamToCacheParams {
@@ -38,7 +40,20 @@ export interface CachedModelHandle {
 
 function sanitizeOpfsFileName(raw: string): string {
   const safe = raw.replace(/[^a-zA-Z0-9._-]/g, '_');
-  return safe.length > 100 ? safe.slice(-100) : safe;
+  return safe.length > 96 ? safe.slice(-96) : safe;
+}
+
+function normalizeUrlForMatch(url: string | null | undefined): string {
+  if (!url) return '';
+  return url.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function getCacheApiKeyUrl(cacheKey: string): string {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://medgemma.local';
+  return `${origin}/__medgemma_model_cache__/${encodeURIComponent(cacheKey)}`;
 }
 
 async function getOpfsModelsDirectory(): Promise<FileSystemDirectoryHandle | null> {
@@ -53,7 +68,6 @@ async function getOpfsModelsDirectory(): Promise<FileSystemDirectoryHandle | nul
   try {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
-    // Probe createWritable availability (supported in Chromium & modern Edge/Firefox)
     const testHandle = await dir.getFileHandle('.probe', { create: true });
     const hasWritable = typeof testHandle.createWritable === 'function';
     await dir.removeEntry('.probe').catch(() => undefined);
@@ -61,6 +75,10 @@ async function getOpfsModelsDirectory(): Promise<FileSystemDirectoryHandle | nul
   } catch {
     return null;
   }
+}
+
+function isCacheApiAvailable(): boolean {
+  return typeof caches !== 'undefined' && typeof caches.open === 'function';
 }
 
 export async function requestPersistentBrowserStorage(): Promise<boolean> {
@@ -105,6 +123,7 @@ export async function getLocalStorageQuotaInfo(): Promise<StorageQuotaInfo> {
     quotaBytes,
     isPersisted,
     opfsSupported: opfsDir !== null,
+    cacheApiSupported: isCacheApiAvailable(),
   };
 }
 
@@ -118,11 +137,11 @@ export function buildModelCacheKey(params: {
   if (params.sha256) {
     return `sha256:${params.sha256.toLowerCase()}`;
   }
-  if (params.resolvedUrl) {
-    return `url:${params.resolvedUrl.trim()}`;
-  }
   if (params.modelUrl) {
-    return `uri:${params.modelUrl.trim()}`;
+    return `uri:${normalizeUrlForMatch(params.modelUrl)}`;
+  }
+  if (params.resolvedUrl) {
+    return `url:${normalizeUrlForMatch(params.resolvedUrl)}`;
   }
   return `local:${params.localFileName ?? 'model.litertlm'}:${params.localFileSize ?? 0}`;
 }
@@ -131,11 +150,13 @@ export async function listCachedModels(): Promise<CachedModelRecord[]> {
   return idbGetAllCachedModels();
 }
 
-export async function findCachedModelByAnyKey(
-  candidateKeys: string[],
-  modelUrl?: string | null,
-): Promise<CachedModelHandle | null> {
-  const uniqueKeys = Array.from(new Set(candidateKeys.filter(Boolean)));
+export async function findCachedModelForSource(params: {
+  candidateKeys?: string[];
+  modelUrl?: string | null;
+  sourceType?: ModelSourceType;
+  fileName?: string | null;
+}): Promise<CachedModelHandle | null> {
+  const uniqueKeys = Array.from(new Set((params.candidateKeys ?? []).filter(Boolean)));
   for (const key of uniqueKeys) {
     const record = await idbGetCachedModel(key);
     if (record) {
@@ -144,11 +165,35 @@ export async function findCachedModelByAnyKey(
     }
   }
 
-  if (modelUrl) {
-    const all = await idbGetAllCachedModels();
-    const matched = all.find((item) => item.modelUrl === modelUrl.trim());
-    if (matched) {
-      const handle = await openCachedModel(matched);
+  const all = await idbGetAllCachedModels();
+  const normTargetUrl = normalizeUrlForMatch(params.modelUrl);
+
+  // Match by normalized URI/URL first
+  if (normTargetUrl) {
+    const byUrl = all.find(
+      (item) => normalizeUrlForMatch(item.modelUrl) === normTargetUrl,
+    );
+    if (byUrl) {
+      const handle = await openCachedModel(byUrl);
+      if (handle) return handle;
+    }
+  }
+
+  // Match by exact filename if provided
+  if (params.fileName) {
+    const targetFile = params.fileName.trim().toLowerCase();
+    const byFile = all.find((item) => item.fileName.trim().toLowerCase() === targetFile);
+    if (byFile) {
+      const handle = await openCachedModel(byFile);
+      if (handle) return handle;
+    }
+  }
+
+  // For standard presets (medgemma_hf or gemma4_e2b_preset), match by sourceType if URL matches preset
+  if (params.sourceType === 'medgemma_hf' || params.sourceType === 'gemma4_e2b_preset') {
+    const byPreset = all.find((item) => item.sourceType === params.sourceType);
+    if (byPreset) {
+      const handle = await openCachedModel(byPreset);
       if (handle) return handle;
     }
   }
@@ -163,56 +208,81 @@ export async function openCachedModelByKey(cacheKey: string): Promise<CachedMode
 }
 
 async function openCachedModel(record: CachedModelRecord): Promise<CachedModelHandle | null> {
+  // 1. Try OPFS disk-backed File
   if (record.storageBackend === 'opfs' && record.opfsFileName) {
     const dir = await getOpfsModelsDirectory();
-    if (!dir) return null;
-    try {
-      const fileHandle = await dir.getFileHandle(record.opfsFileName, { create: false });
-      const file = await fileHandle.getFile();
-      if (file.size === 0) {
-        await deleteCachedModel(record.cacheKey);
-        return null;
+    if (dir) {
+      try {
+        const fileHandle = await dir.getFileHandle(record.opfsFileName, { create: false });
+        const file = await fileHandle.getFile();
+        if (file.size > 0) {
+          const updatedRecord: CachedModelRecord = {
+            ...record,
+            lastUsedAt: Date.now(),
+          };
+          await idbPutCachedModel(updatedRecord).catch(() => undefined);
+          return { record: updatedRecord, blob: file };
+        }
+      } catch {
+        // Fall through to cleanup
       }
+    }
+  }
+
+  // 2. Try Cache API streaming store
+  if (record.storageBackend === 'cache_api' && isCacheApiAvailable()) {
+    try {
+      const cache = await caches.open(CACHE_API_NAME);
+      const response = await cache.match(getCacheApiKeyUrl(record.cacheKey));
+      if (response) {
+        const blob = await response.blob();
+        if (blob.size > 0) {
+          const updatedRecord: CachedModelRecord = {
+            ...record,
+            lastUsedAt: Date.now(),
+          };
+          await idbPutCachedModel(updatedRecord).catch(() => undefined);
+          return { record: updatedRecord, blob };
+        }
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  // 3. Try IndexedDB Blob fallback
+  if (record.storageBackend === 'indexeddb') {
+    const blob = await idbGetModelBlob(record.cacheKey);
+    if (blob && blob.size > 0) {
       const updatedRecord: CachedModelRecord = {
         ...record,
         lastUsedAt: Date.now(),
       };
-      await idbPutCachedModel(updatedRecord);
-      return { record: updatedRecord, blob: file };
-    } catch {
-      // File missing on disk — clean up stale metadata
-      await idbDeleteCachedModel(record.cacheKey).catch(() => undefined);
-      return null;
+      await idbPutCachedModel(updatedRecord).catch(() => undefined);
+      return { record: updatedRecord, blob };
     }
   }
 
-  const blob = await idbGetModelBlob(record.cacheKey);
-  if (!blob || blob.size === 0) {
-    await idbDeleteCachedModel(record.cacheKey).catch(() => undefined);
-    return null;
-  }
-
-  const updatedRecord: CachedModelRecord = {
-    ...record,
-    lastUsedAt: Date.now(),
-  };
-  await idbPutCachedModel(updatedRecord);
-  return { record: updatedRecord, blob };
+  // Missing or 0-byte corrupted entry — clean up stale metadata
+  await idbDeleteCachedModel(record.cacheKey).catch(() => undefined);
+  return null;
 }
 
 export async function saveModelStreamToLocalCache(
   params: SaveStreamToCacheParams,
 ): Promise<CachedModelHandle> {
   await requestPersistentBrowserStorage();
-  const dir = await getOpfsModelsDirectory();
 
+  // Primary: Origin Private File System (OPFS) — best for multi-GB .litertlm files with zero RAM bloat
+  const dir = await getOpfsModelsDirectory();
   if (dir) {
-    const baseName = sanitizeOpfsFileName(
-      `${params.cacheKey.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 32)}_${params.fileName}`,
+    const uniqueSuffix = Date.now().toString(36);
+    const finalFileName = sanitizeOpfsFileName(
+      `${params.cacheKey.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 28)}_${uniqueSuffix}_${params.fileName}`,
     );
-    const tempName = `${baseName}.part`;
-    const tempHandle = await dir.getFileHandle(tempName, { create: true });
-    const writable = await tempHandle.createWritable();
+
+    const fileHandle = await dir.getFileHandle(finalFileName, { create: true });
+    const writable = await fileHandle.createWritable();
 
     const reader = params.stream.getReader();
     let loadedBytes = 0;
@@ -242,18 +312,17 @@ export async function saveModelStreamToLocalCache(
       await writable.close();
       params.onProgress?.(loadedBytes, params.totalBytes ?? loadedBytes);
 
-      // Atomically rename .part -> final filename if supported, otherwise keep finalized file
-      let finalFileName = tempName;
-      const movable = tempHandle as FileSystemFileHandle & {
-        move?: (newName: string) => Promise<void>;
-      };
-      if (typeof movable.move === 'function') {
-        await movable.move(baseName);
-        finalFileName = baseName;
+      const file = await fileHandle.getFile();
+      if (file.size === 0) {
+        await dir.removeEntry(finalFileName).catch(() => undefined);
+        throw new Error('Downloaded model file was empty (0 bytes).');
       }
 
-      const finalHandle = await dir.getFileHandle(finalFileName, { create: false });
-      const file = await finalHandle.getFile();
+      // Remove any older OPFS file that shared the same cacheKey before saving new metadata
+      const previous = await idbGetCachedModel(params.cacheKey);
+      if (previous?.opfsFileName && previous.opfsFileName !== finalFileName) {
+        await dir.removeEntry(previous.opfsFileName).catch(() => undefined);
+      }
 
       const now = Date.now();
       const record: CachedModelRecord = {
@@ -273,14 +342,74 @@ export async function saveModelStreamToLocalCache(
       return { record, blob: file };
     } catch (err) {
       await writable.abort().catch(() => undefined);
-      await dir.removeEntry(tempName).catch(() => undefined);
+      await dir.removeEntry(finalFileName).catch(() => undefined);
       throw err;
     } finally {
       reader.releaseLock();
     }
   }
 
-  // Fallback for browsers without OPFS writable streams: buffer chunks into IndexedDB Blob
+  // Secondary: Browser Cache API (streams directly to browser disk cache without JS ArrayBuffer OOM)
+  if (isCacheApiAvailable()) {
+    let loadedBytes = 0;
+    let lastEmit = 0;
+    const progressTransform = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (params.signal?.aborted) {
+          controller.error(new DOMException('Download cancelled', 'AbortError'));
+          return;
+        }
+        loadedBytes += chunk.byteLength;
+        const now = performance.now();
+        if (now - lastEmit >= 120 || (params.totalBytes && loadedBytes >= params.totalBytes)) {
+          lastEmit = now;
+          params.onProgress?.(loadedBytes, params.totalBytes);
+        }
+        controller.enqueue(chunk);
+      },
+      flush() {
+        params.onProgress?.(loadedBytes, params.totalBytes ?? loadedBytes);
+      },
+    });
+
+    const trackedStream = params.stream.pipeThrough(progressTransform);
+    const cache = await caches.open(CACHE_API_NAME);
+    const cacheUrl = getCacheApiKeyUrl(params.cacheKey);
+
+    await cache.put(
+      cacheUrl,
+      new Response(trackedStream, {
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          ...(params.totalBytes ? { 'Content-Length': String(params.totalBytes) } : {}),
+        },
+      }),
+    );
+
+    const matched = await cache.match(cacheUrl);
+    if (!matched) {
+      throw new Error('Failed to verify cached model in browser Cache Storage.');
+    }
+    const blob = await matched.blob();
+    const now = Date.now();
+    const record: CachedModelRecord = {
+      cacheKey: params.cacheKey,
+      displayName: params.displayName,
+      fileName: params.fileName,
+      sourceType: params.sourceType,
+      modelUrl: params.modelUrl,
+      sha256: params.sha256,
+      sizeBytes: blob.size || loadedBytes,
+      cachedAt: now,
+      lastUsedAt: now,
+      storageBackend: 'cache_api',
+      opfsFileName: null,
+    };
+    await idbPutCachedModel(record);
+    return { record, blob };
+  }
+
+  // Tertiary Fallback: IndexedDB Blob
   const reader = params.stream.getReader();
   const chunks: ArrayBuffer[] = [];
   let loadedBytes = 0;
@@ -361,6 +490,24 @@ export async function saveLocalFileToCache(
   });
 }
 
+export async function exportCachedModelToDownloads(cacheKey: string): Promise<string> {
+  const handle = await openCachedModelByKey(cacheKey);
+  if (!handle) {
+    throw new Error('Cached model file is no longer available on disk.');
+  }
+  const objectUrl = URL.createObjectURL(handle.blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = handle.record.fileName.endsWith('.litertlm')
+    ? handle.record.fileName
+    : `${handle.record.fileName}.litertlm`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+  return link.download;
+}
+
 export async function deleteCachedModel(cacheKey: string): Promise<void> {
   const record = await idbGetCachedModel(cacheKey);
   if (record?.storageBackend === 'opfs' && record.opfsFileName) {
@@ -368,6 +515,9 @@ export async function deleteCachedModel(cacheKey: string): Promise<void> {
     if (dir) {
       await dir.removeEntry(record.opfsFileName).catch(() => undefined);
     }
+  } else if (record?.storageBackend === 'cache_api' && isCacheApiAvailable()) {
+    const cache = await caches.open(CACHE_API_NAME);
+    await cache.delete(getCacheApiKeyUrl(cacheKey)).catch(() => undefined);
   }
   await idbDeleteCachedModel(cacheKey);
 }

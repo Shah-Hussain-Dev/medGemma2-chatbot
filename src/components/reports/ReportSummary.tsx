@@ -1,15 +1,18 @@
+import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
   Cpu,
   FileWarning,
   HelpCircle,
   MessageSquarePlus,
+  ScanLine,
   Stethoscope,
 } from 'lucide-react';
 import { DOCUMENT_CATEGORY_LABELS, MODEL_STATUS_LABELS } from '@/src/config/appConfig';
 import { AbnormalValues } from '@/src/components/reports/AbnormalValues';
 import { FindingsTable } from '@/src/components/reports/FindingsTable';
 import { FilePreview } from '@/src/components/upload/FilePreview';
+import { Button } from '@/src/components/ui/button';
 import { Separator } from '@/src/components/ui/separator';
 import { useModelStore } from '@/src/stores/modelStore';
 import type { LabFinding, UploadedMedicalDocument } from '@/src/types/medical';
@@ -20,6 +23,7 @@ interface ReportSummaryProps {
 }
 
 export function ReportSummary({ document, onInsertPrompt }: ReportSummaryProps) {
+  const navigate = useNavigate();
   const modelStatus = useModelStore((s) => s.status);
   const runtimeInfo = useModelStore((s) => s.runtimeInfo);
   const { analysis } = document;
@@ -59,6 +63,19 @@ export function ReportSummary({ document, onInsertPrompt }: ReportSummaryProps) 
       </div>
 
       <FilePreview document={document} />
+
+      {document.kind === 'image' && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => navigate(`/xray-studio?docId=${encodeURIComponent(document.id)}`)}
+          className="w-full"
+        >
+          <ScanLine className="h-3.5 w-3.5 text-primary" />
+          <span>Open in X-Ray Studio (Draw Circles &amp; Info)</span>
+        </Button>
+      )}
 
       <section className="space-y-1.5">
         <h4 className="font-display text-xs font-semibold text-foreground">

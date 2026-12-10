@@ -11,6 +11,7 @@ interface HeaderProps {
 
 function getBreadcrumbLabel(pathname: string): string {
   if (pathname.startsWith('/chat')) return 'Consultation';
+  if (pathname.startsWith('/xray-studio')) return 'X-Ray Studio';
   if (pathname.startsWith('/history')) return 'Chat History';
   if (pathname.startsWith('/reports')) return 'Uploaded Reports';
   if (pathname.startsWith('/settings')) return 'Model & Privacy Settings';

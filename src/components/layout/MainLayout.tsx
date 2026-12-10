@@ -1,12 +1,18 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { X } from 'lucide-react';
+import { toast } from 'sonner';
 import { Header } from '@/src/components/layout/Header';
 import { Sidebar } from '@/src/components/layout/Sidebar';
 import { ModelSetupDialog } from '@/src/components/model/ModelSetupDialog';
 import { ReportSummary } from '@/src/components/reports/ReportSummary';
-import { refreshCachedModels, refreshHardwareDiagnostics } from '@/src/services/ai/modelManager';
+import {
+  initializeCachedModelByKey,
+  refreshCachedModels,
+  refreshHardwareDiagnostics,
+} from '@/src/services/ai/modelManager';
 import { useChatStore } from '@/src/stores/chatStore';
+import { useModelStore } from '@/src/stores/modelStore';
 import { cn } from '@/src/utils/cn';
 
 interface MainLayoutProps {
@@ -16,6 +22,7 @@ interface MainLayoutProps {
 export function MainLayout({ children }: MainLayoutProps) {
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const autoLoadAttemptedRef = useRef(false);
 
   const documents = useChatStore((s) => s.documents);
   const activeInspectDocumentId = useChatStore((s) => s.activeInspectDocumentId);
@@ -25,12 +32,49 @@ export function MainLayout({ children }: MainLayoutProps) {
   const setComposerDraft = useChatStore((s) => s.setComposerDraft);
   const activeConversationId = useChatStore((s) => s.activeConversationId);
   const hydrateFromIndexedDb = useChatStore((s) => s.hydrateFromIndexedDb);
+  const hydrateModelPrefs = useModelStore((s) => s.hydrateModelPrefs);
 
   useEffect(() => {
-    void hydrateFromIndexedDb();
-    void refreshHardwareDiagnostics();
-    void refreshCachedModels();
-  }, [hydrateFromIndexedDb]);
+    let cancelled = false;
+
+    const bootstrap = async () => {
+      const [, , diagnostics, cacheState] = await Promise.all([
+        hydrateFromIndexedDb(),
+        hydrateModelPrefs(),
+        refreshHardwareDiagnostics(),
+        refreshCachedModels(),
+      ]);
+
+      if (cancelled || autoLoadAttemptedRef.current) return;
+
+      const storeState = useModelStore.getState();
+      if (
+        storeState.config.autoLoadCachedModel &&
+        diagnostics.supported &&
+        storeState.status === 'not_initialized' &&
+        cacheState.models.length > 0
+      ) {
+        autoLoadAttemptedRef.current = true;
+        try {
+          const info = await initializeCachedModelByKey(cacheState.models[0].cacheKey);
+          if (!cancelled) {
+            toast.success(`Auto-loaded ${info.displayName} from laptop cache.`);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            const msg = err instanceof Error ? err.message : 'Auto-load from laptop cache failed.';
+            toast.error(msg);
+          }
+        }
+      }
+    };
+
+    void bootstrap();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateFromIndexedDb, hydrateModelPrefs]);
 
   const documentList = useMemo(
     () => Object.values(documents).sort((a, b) => b.uploadedAt - a.uploadedAt),

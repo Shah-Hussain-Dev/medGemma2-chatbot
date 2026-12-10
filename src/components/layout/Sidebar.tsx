@@ -5,6 +5,7 @@ import {
   History,
   MessageSquare,
   Plus,
+  ScanLine,
   Settings,
   Stethoscope,
   Trash2,
@@ -42,6 +43,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const setModelDialogOpen = useModelStore((s) => s.setModelDialogOpen);
 
   const uploadedCount = Object.keys(documents).length;
+  const imageCount = Object.values(documents).filter((d) => d.kind === 'image').length;
   const isModelBusy =
     modelStatus === 'initializing' ||
     modelStatus === 'downloading' ||
@@ -131,6 +133,18 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
             <MessageSquare className="h-4 w-4" />
             <span>Assistant</span>
           </span>
+        </NavLink>
+
+        <NavLink to="/xray-studio" className={navItemClass} onClick={onCloseMobile}>
+          <span className="flex items-center gap-2.5">
+            <ScanLine className="h-4 w-4" />
+            <span>X-Ray Studio</span>
+          </span>
+          {imageCount > 0 && (
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {imageCount}
+            </span>
+          )}
         </NavLink>
 
         <NavLink to="/history" className={navItemClass} onClick={onCloseMobile}>

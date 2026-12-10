@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
@@ -10,10 +10,11 @@ import {
   ExternalLink,
   FolderOpen,
   HardDrive,
+  HardDriveDownload,
+  KeyRound,
   Play,
   Power,
   RefreshCw,
-  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -33,6 +34,7 @@ import { Separator } from '@/src/components/ui/separator';
 import { Switch } from '@/src/components/ui/switch';
 import {
   cancelModelDownload,
+  exportCachedModelToLaptopDownloads,
   initializeCachedModelByKey,
   initializeSelectedModel,
   refreshCachedModels,
@@ -60,6 +62,12 @@ const SOURCE_ORDER: ModelSourceType[] = [
   'custom_url',
 ];
 
+function formatStorageBackendLabel(backend: 'opfs' | 'cache_api' | 'indexeddb'): string {
+  if (backend === 'opfs') return 'OPFS';
+  if (backend === 'cache_api') return 'Cache Storage';
+  return 'IndexedDB';
+}
+
 export function ModelSetupDialog() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -76,6 +84,7 @@ export function ModelSetupDialog() {
   const storageQuota = useModelStore((s) => s.storageQuota);
   const setSourceType = useModelStore((s) => s.setSourceType);
   const updateConfig = useModelStore((s) => s.updateConfig);
+  const clearSavedAccessToken = useModelStore((s) => s.clearSavedAccessToken);
   const setSelectedLocalFile = useModelStore((s) => s.setSelectedLocalFile);
 
   const form = useForm<ModelFormValues>({
@@ -100,6 +109,38 @@ export function ModelSetupDialog() {
     status === 'initializing' || status === 'downloading' || status === 'loading';
   const preset = MODEL_PRESETS[config.sourceType];
 
+  const watchedModelUrl = form.watch('modelUrl');
+  const watchedAccessToken = form.watch('accessToken');
+
+  const matchingCachedModel = useMemo(() => {
+    if (cachedModels.length === 0) return null;
+    if (config.sourceType === 'medgemma_local_file') {
+      if (!selectedLocalFile) return null;
+      return (
+        cachedModels.find(
+          (item) =>
+            item.fileName.toLowerCase() === selectedLocalFile.name.toLowerCase() &&
+            item.sizeBytes === selectedLocalFile.size,
+        ) ?? null
+      );
+    }
+
+    const normalizedUrl = watchedModelUrl.trim().replace(/\/+$/, '').toLowerCase();
+    return (
+      cachedModels.find((item) => {
+        const itemUrl = item.modelUrl?.trim().replace(/\/+$/, '').toLowerCase();
+        const itemKey = item.cacheKey.trim().replace(/\/+$/, '').toLowerCase();
+        if (normalizedUrl && (itemUrl === normalizedUrl || itemKey === normalizedUrl)) {
+          return true;
+        }
+        return (
+          (config.sourceType === 'medgemma_hf' || config.sourceType === 'gemma4_e2b_preset') &&
+          item.sourceType === config.sourceType
+        );
+      }) ?? null
+    );
+  }, [cachedModels, config.sourceType, selectedLocalFile, watchedModelUrl]);
+
   const onSubmit = async (values: ModelFormValues) => {
     updateConfig({
       modelUrl: values.modelUrl.trim(),
@@ -120,7 +161,7 @@ export function ModelSetupDialog() {
     try {
       const info = await initializeSelectedModel();
       toast.success(
-        `${info.displayName} is ready${info.loadedFromCache ? ' (loaded from laptop cache)' : ' (saved locally on laptop)'}.`,
+        `${info.displayName} is ready${info.loadedFromCache ? ' (loaded directly from laptop cache)' : ' (saved locally on laptop)'}.`,
       );
       setOpen(false);
     } catch (err) {
@@ -140,9 +181,25 @@ export function ModelSetupDialog() {
     }
   };
 
+  const handleExportCachedModel = async (cacheKey: string) => {
+    try {
+      const fileName = await exportCachedModelToLaptopDownloads(cacheKey);
+      toast.success(`Exported "${fileName}" to your laptop Downloads folder.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to export cached model.';
+      toast.error(msg);
+    }
+  };
+
   const handleDeleteCachedModel = async (cacheKey: string, name: string) => {
     await removeCachedModelFromLaptop(cacheKey);
     toast.success(`Removed cached model "${name}" from laptop storage.`);
+  };
+
+  const handleClearToken = () => {
+    clearSavedAccessToken();
+    form.setValue('accessToken', '');
+    toast.success('Cleared saved Hugging Face token from local storage.');
   };
 
   const handleUnload = async () => {
@@ -150,14 +207,23 @@ export function ModelSetupDialog() {
     toast.success('Unloaded model weights from WebGPU memory.');
   };
 
+  const diskCacheTierLabel = storageQuota
+    ? storageQuota.opfsSupported
+      ? 'OPFS'
+      : storageQuota.cacheApiSupported
+        ? 'Cache Storage'
+        : 'IndexedDB'
+    : 'Checking...';
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>On-Device LiteRT-LM Model Setup</DialogTitle>
           <DialogDescription>
-            Models are cached directly on your laptop (OPFS) after the first download so you can
-            reload offline without re-downloading.
+            Download once and cache directly on your laptop so future visits load from disk without
+            re-downloading. You can also save your Hugging Face token locally or export a `.litertlm`
+            backup file.
           </DialogDescription>
         </DialogHeader>
 
@@ -196,7 +262,7 @@ export function ModelSetupDialog() {
               )}
               {storageQuota && (
                 <span>
-                  Disk Cache: {storageQuota.opfsSupported ? 'OPFS' : 'IndexedDB'}
+                  Disk Cache: {diskCacheTierLabel}
                   {storageQuota.usageBytes !== null
                     ? ` (${formatBytes(storageQuota.usageBytes)} used)`
                     : ''}
@@ -223,7 +289,9 @@ export function ModelSetupDialog() {
                 <HardDrive className="h-3.5 w-3.5 text-primary" />
                 <span>Saved Locally on This Laptop ({cachedModels.length})</span>
               </p>
-              <span className="text-[11px] text-muted-foreground">Zero download required</span>
+              <span className="text-[11px] text-muted-foreground">
+                No token or re-download required
+              </span>
             </div>
 
             <div className="divide-y divide-border rounded-lg border border-border bg-background">
@@ -245,7 +313,8 @@ export function ModelSetupDialog() {
                         <span className="font-mono tabular-nums">
                           {formatBytes(item.sizeBytes)}
                         </span>{' '}
-                        · {item.fileName} · Used {formatRelativeTime(item.lastUsedAt)}
+                        · {formatStorageBackendLabel(item.storageBackend)} · {item.fileName} · Used{' '}
+                        {formatRelativeTime(item.lastUsedAt)}
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -259,6 +328,18 @@ export function ModelSetupDialog() {
                       >
                         <Play className="h-3 w-3" />
                         <span>{isActive ? 'Reload' : 'Load from Disk'}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        disabled={isBusy}
+                        title="Export .litertlm copy to your Downloads folder"
+                        aria-label={`Export ${item.displayName} to Downloads`}
+                        onClick={() => void handleExportCachedModel(item.cacheKey)}
+                        className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                      >
+                        <HardDriveDownload className="h-3.5 w-3.5" />
                       </Button>
                       <Button
                         type="button"
@@ -386,23 +467,52 @@ export function ModelSetupDialog() {
                   placeholder="hf://litert-community/medgemma-2-e4b-it-litert-lm"
                   {...form.register('modelUrl')}
                 />
+                {matchingCachedModel && (
+                  <p className="flex items-center gap-1.5 text-[11px] font-medium text-clinical-normal">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Already saved on this laptop ({formatBytes(matchingCachedModel.sizeBytes)}) —
+                      will load directly from disk without re-downloading.
+                    </span>
+                  </p>
+                )}
               </div>
 
               {(config.sourceType === 'medgemma_hf' || config.sourceType === 'custom_url') && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="accessToken"
-                    className="flex items-center justify-between font-display text-xs font-semibold text-foreground"
-                  >
-                    <span>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="accessToken"
+                      className="font-display text-xs font-semibold text-foreground"
+                    >
                       Hugging Face Access Token{' '}
-                      {config.sourceType === 'medgemma_hf' ? '(Required for first download)' : '(Optional)'}
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-normal text-[11px] text-muted-foreground">
-                      <ShieldCheck className="h-3 w-3 text-primary" />
-                      Not saved to disk
-                    </span>
-                  </label>
+                      {config.sourceType === 'medgemma_hf'
+                        ? matchingCachedModel
+                          ? '(Cached — optional)'
+                          : '(Required for first download)'
+                        : '(Optional)'}
+                    </label>
+                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                      <span className="inline-flex items-center gap-1">
+                        <KeyRound className="h-3 w-3 text-primary" />
+                        {config.rememberTokenLocally
+                          ? config.accessToken
+                            ? 'Saved locally'
+                            : 'Saves locally on load'
+                          : 'Session only'}
+                      </span>
+                      {(config.accessToken || watchedAccessToken) && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={handleClearToken}
+                          className="font-medium text-destructive hover:underline cursor-pointer"
+                        >
+                          Clear token
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <Input
                     id="accessToken"
                     type="password"
@@ -411,6 +521,28 @@ export function ModelSetupDialog() {
                     placeholder="hf_..."
                     {...form.register('accessToken')}
                   />
+                  <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-medium text-foreground">
+                        Remember Hugging Face token locally on this laptop
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Keeps your token in local browser storage across refreshes. Stored only on
+                        this device.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={config.rememberTokenLocally}
+                      disabled={isBusy}
+                      onCheckedChange={(checked) =>
+                        updateConfig({
+                          rememberTokenLocally: checked,
+                          accessToken: form.getValues('accessToken').trim(),
+                        })
+                      }
+                      aria-label="Remember Hugging Face token locally"
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -423,8 +555,8 @@ export function ModelSetupDialog() {
                   Save Model Locally on This Laptop
                 </p>
                 <p className="text-[11px] text-muted-foreground">
-                  Persists the `.litertlm` bundle in browser Origin Private File System (OPFS) so
-                  future visits load immediately without downloading again.
+                  Persists the `.litertlm` bundle on disk (OPFS / Cache Storage) so future visits
+                  load immediately without re-downloading.
                 </p>
               </div>
               <Switch
@@ -432,6 +564,24 @@ export function ModelSetupDialog() {
                 disabled={isBusy}
                 onCheckedChange={(checked) => updateConfig({ cacheModelLocally: checked })}
                 aria-label="Save model locally on laptop"
+              />
+            </div>
+
+            <div className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-muted/40 p-3 sm:flex-row sm:items-center">
+              <div className="space-y-0.5">
+                <p className="font-display text-xs font-semibold text-foreground">
+                  Auto-Load Cached Model on Startup
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Automatically mounts your most recently used cached model into WebGPU whenever you
+                  reopen the app.
+                </p>
+              </div>
+              <Switch
+                checked={config.autoLoadCachedModel}
+                disabled={isBusy}
+                onCheckedChange={(checked) => updateConfig({ autoLoadCachedModel: checked })}
+                aria-label="Auto-load cached model on startup"
               />
             </div>
 
@@ -515,8 +665,17 @@ export function ModelSetupDialog() {
                 Close
               </Button>
               <Button type="submit" form="model-setup-form" disabled={!diagnostics.supported}>
-                <Download className="h-4 w-4" />
-                <span>{runtimeInfo ? 'Load / Switch Model' : 'Initialize Local Model'}</span>
+                {matchingCachedModel ? (
+                  <>
+                    <HardDrive className="h-4 w-4" />
+                    <span>Load Cached Model from Disk</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4" />
+                    <span>{runtimeInfo ? 'Load / Switch Model' : 'Initialize Local Model'}</span>
+                  </>
+                )}
               </Button>
             </>
           )}

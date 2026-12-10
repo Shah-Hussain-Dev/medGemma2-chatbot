@@ -6,6 +6,7 @@ import {
   MessageSquare,
   PanelRightOpen,
   Plus,
+  ScanLine,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -299,6 +300,19 @@ export function HistoryPage() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
+                        {doc.kind === 'image' && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              navigate(`/xray-studio?docId=${encodeURIComponent(doc.id)}`)
+                            }
+                          >
+                            <ScanLine className="h-3.5 w-3.5 text-primary" />
+                            <span>Studio</span>
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           variant="outline"

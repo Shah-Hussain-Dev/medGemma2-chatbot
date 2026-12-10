@@ -101,6 +101,36 @@ export interface StructuredReportAnalysis {
   extractedAt: number;
 }
 
+export type XrayAnnotationSeverity = 'urgent' | 'moderate' | 'attention' | 'normal_landmark';
+
+export type XrayAnnotationSource = 'ai' | 'user';
+
+export interface XrayAnnotation {
+  id: string;
+  /** Horizontal center in normalized 0..100 image coordinates */
+  x: number;
+  /** Vertical center in normalized 0..100 image coordinates */
+  y: number;
+  /** Circle radius as percentage of image width (3..35) */
+  radius: number;
+  shape: 'circle' | 'pin';
+  title: string;
+  finding: string;
+  clinicalNote: string;
+  severity: XrayAnnotationSeverity;
+  source: XrayAnnotationSource;
+  createdAt: number;
+  visible?: boolean;
+}
+
+export interface XrayStudioSummary {
+  modality: string;
+  overallImpression: string;
+  limitations: string;
+  analyzedAt: number;
+  modelName: string;
+}
+
 export interface UploadedMedicalDocument {
   id: string;
   name: string;
@@ -119,6 +149,8 @@ export interface UploadedMedicalDocument {
   parseStatus: 'processing' | 'ready' | 'error';
   parseError: string | null;
   analysis: StructuredReportAnalysis;
+  xrayAnnotations?: XrayAnnotation[];
+  xrayStudioSummary?: XrayStudioSummary | null;
 }
 
 export type ChatRole = 'user' | 'assistant';

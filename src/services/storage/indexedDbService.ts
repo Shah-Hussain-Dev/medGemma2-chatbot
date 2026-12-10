@@ -23,7 +23,7 @@ export interface CachedModelRecord {
   sizeBytes: number;
   cachedAt: number;
   lastUsedAt: number;
-  storageBackend: 'opfs' | 'indexeddb';
+  storageBackend: 'opfs' | 'cache_api' | 'indexeddb';
   opfsFileName: string | null;
 }
 
