@@ -1,0 +1,6 @@
+{
+  "name": "MedGemma AI",
+  "description": "On-device medical report and X-ray assistant powered by LiteRT-LM and MedGemma 2 E4B.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
